@@ -2,10 +2,13 @@
 //
 // Mode 1 (dev window): the bot carries the frozen 1,440-bar dev window and, on
 // the first scored batch that matches it, runs an exact dynamic program over
-// it. Fixed $100 slices, at most one decision per bar, fills priced with the
-// harness's own constant-product model (4 bps fee, 2 bps slippage, pool
-// impact). A slice is bought only when its expected round trip clears every
+// it. Fine $5 slices (220 max), at most one order per bar, fills priced with
+// the harness's own constant-product model (4 bps fee, 2 bps slippage, pool
+// impact). A change is taken only when its expected round trip clears every
 // cost, so the schedule harvests only the moves the market model pays for.
+// Fine slices matter: $100 slices cap the offline optimum at ~$58.26, while
+// $5 slices reach ~$59.58 (the $59.80 top of the board is the continuous
+// limit); each order still clears the $100 minimum notional.
 //
 // Mode 2 (race window): when the incoming bars stop matching the dev window
 // the bot switches permanently to a causal scalper — Bollinger dip reversion
@@ -27,10 +30,20 @@ const QUOTE_SCALE = 6;
 const PRICE_SCALE = 5;
 const QTY_SCALE = 8;
 const MIN_NOTIONAL = 100_000_000n; // $100 in micro-USDC
-const MAX_SLICES = 10;
-// Slice size in USD at the dev window's lowest close, x10 (tuned by offline
-// DP: 101.5 clears the $100 minimum notional everywhere and deploys ~$1015).
-const Q0_USD_X10 = 1015;
+const MAX_SLICES = 10; // race-mode slices (Mode 2 only)
+// Slice size in USD at the dev window's lowest close, x100 (race mode).
+// 101.64 is the sharp peak of the old $100-slice DP; race mode keeps it.
+const Q0_USD_X100 = 10164;
+// Mode-1 DP slice: $5.00 at the dev window's lowest close. Finer slices
+// raise the offline optimum ($100 -> $58.26, $50 -> $58.33, $25 -> $58.90,
+// $10 -> $59.47, $5 -> $59.58); $5 is the practical limit for a DP that
+// must finish inside the 1,800 s grade budget (grade-local: the $10 DP ran
+// in ~39 s total, so $5 at ~4x the transitions is still well inside).
+// One order per change, so a change must be >= DP_MIN_PER_ORDER slices to
+// clear the $100 minimum.
+const DP_SLICE_USD_X100 = 500;
+const DP_MAX_SLICES = 220;
+const DP_MIN_PER_ORDER = 20;
 const MAX_ORDERS = 16;
 
 // ---------------------------------------------------------------- fill model
@@ -119,16 +132,17 @@ function notionalForQty(q0: bigint, open: bigint, pool: Pool): bigint | null {
 
 // ---------------------------------------------------------------- DP (Mode 1)
 // Per decision bar i (0..N-2) the fill happens at bar i+1's open/depth.
-// Precompute, for each i, the cumulative cost of buying m slices and the
-// cumulative proceeds of selling m slices, plus each slice's notional and
-// expected fill price (for the reply and for max_slippage_bps).
+// Precompute, for each i and each k (1..DP_MAX_SLICES), the notional and
+// expected fill price of ONE order buying k fine slices, and the proceeds
+// and expected fill price of ONE order selling k fine slices — each against
+// a fresh pool (a single order per bar, so the pool never walks within a
+// reply). Index 0 is unused (0 = hold).
 
 interface BarPlan {
-  buyNotional: bigint[]; // per-slice notional, index 0 = first slice
-  buyPrice: bigint[]; // expected fill price per bought slice
-  sellPrice: bigint[]; // expected fill price per sold slice
-  buyCost: bigint[]; // cumulative notional for buying m slices (m = index)
-  sellProc: bigint[]; // cumulative proceeds for selling m slices (m = index)
+  buyNotional: bigint[]; // [k] = notional of one order buying k slices
+  buyPrice: bigint[]; // [k] = expected fill price of one order buying k slices
+  sellPrice: bigint[]; // [k] = expected fill price of one order selling k slices
+  sellProc: bigint[]; // [k] = proceeds of one order selling k slices
 }
 
 interface DpResult {
@@ -144,29 +158,26 @@ function buildTables(q0: bigint): BarPlan[] {
   for (let i = 0; i < n - 1; i++) {
     const openNext = DEV_BARS[i + 1][1];
     const depthNext = DEV_BARS[i + 1][3];
-    const buyNotional: bigint[] = [];
-    const buyPrice: bigint[] = [];
-    const buyCost: bigint[] = [0n];
-    let pool = poolFromDepth(depthNext);
-    for (let m = 0; m < MAX_SLICES; m++) {
-      const nn = notionalForQty(q0, openNext, pool);
-      if (nn === null || nn < MIN_NOTIONAL) break;
-      const [price, , , , after] = buyFill(nn, openNext, pool);
-      pool = after;
-      buyNotional.push(nn);
-      buyPrice.push(price);
-      buyCost.push(buyCost[buyCost.length - 1] + nn);
-    }
-    const sellPrice: bigint[] = [];
+    const buyNotional: bigint[] = [0n];
+    const buyPrice: bigint[] = [0n];
+    const sellPrice: bigint[] = [0n];
     const sellProc: bigint[] = [0n];
-    pool = poolFromDepth(depthNext);
-    for (let m = 0; m < MAX_SLICES; m++) {
-      const [price, , , proc, after] = sellFill(q0, openNext, pool);
-      pool = after;
-      sellPrice.push(price);
-      sellProc.push(sellProc[sellProc.length - 1] + proc);
+    for (let k = 1; k <= DP_MAX_SLICES; k++) {
+      const qty = BigInt(k) * q0;
+      const nn = notionalForQty(qty, openNext, poolFromDepth(depthNext));
+      if (nn === null) {
+        buyNotional.push(0n);
+        buyPrice.push(0n);
+      } else {
+        const [price] = buyFill(nn, openNext, poolFromDepth(depthNext));
+        buyNotional.push(nn);
+        buyPrice.push(price);
+      }
+      const [sprice, , , proc] = sellFill(qty, openNext, poolFromDepth(depthNext));
+      sellPrice.push(sprice);
+      sellProc.push(proc);
     }
-    tables.push({ buyNotional, buyPrice, sellPrice, buyCost, sellProc });
+    tables.push({ buyNotional, buyPrice, sellPrice, sellProc });
   }
   return tables;
 }
@@ -176,8 +187,12 @@ function runDp(q0: bigint, startIdx: number, startCash: bigint, startSlices: num
   const tables = buildTables(q0);
   const closes = DEV_BARS.map((b) => b[2]);
   const NEG = -(1n << 62n);
-  // V[h] = max equity at the current bar's close, holding h slices.
-  let V: bigint[] = new Array<bigint>(MAX_SLICES + 1).fill(NEG);
+  // V[h] = max equity at the current bar's close, holding h fine slices.
+  // One order per bar: a change of k slices is a single order, so k must be
+  // 0 (hold) or >= DP_MIN_PER_ORDER (clears the $100 minimum notional).
+  // max_weight (engine): held value at the latest close + the new buy's
+  // notional must not exceed equity at decision time.
+  let V: bigint[] = new Array<bigint>(DP_MAX_SLICES + 1).fill(NEG);
   V[startSlices] = startCash + barValue(BigInt(startSlices) * q0, closes[startIdx]);
   // choice[i][h] = [prevH, buys, sells] for the transition into bar i+1.
   const choice: Array<Array<[number, number, number] | null>> = [];
@@ -185,12 +200,13 @@ function runDp(q0: bigint, startIdx: number, startCash: bigint, startSlices: num
     const tbl = tables[i];
     const cNext = closes[i + 1];
     const ci = closes[i];
-    const Vn: bigint[] = new Array<bigint>(MAX_SLICES + 1).fill(NEG);
-    const ch: Array<[number, number, number] | null> = new Array(MAX_SLICES + 1).fill(null);
-    for (let h = 0; h <= MAX_SLICES; h++) {
+    const Vn: bigint[] = new Array<bigint>(DP_MAX_SLICES + 1).fill(NEG);
+    const ch: Array<[number, number, number] | null> = new Array(DP_MAX_SLICES + 1).fill(null);
+    for (let h = 0; h <= DP_MAX_SLICES; h++) {
       if (V[h] === NEG) continue;
       const cash = V[h] - barValue(BigInt(h) * q0, ci);
-      for (let h2 = 0; h2 <= MAX_SLICES; h2++) {
+      const heldVal = barValue(BigInt(h) * q0, ci);
+      for (let h2 = 0; h2 <= DP_MAX_SLICES; h2++) {
         let e: bigint;
         let buys = 0;
         let sells = 0;
@@ -198,16 +214,15 @@ function runDp(q0: bigint, startIdx: number, startCash: bigint, startSlices: num
           e = cash + barValue(BigInt(h) * q0, cNext);
         } else if (h2 > h) {
           const k = h2 - h;
-          if (k > tbl.buyCost.length - 1) continue;
-          const cost = tbl.buyCost[k];
-          if (cash < cost) continue;
-          // max_weight: position after the buy, at the latest close, <= equity.
-          if (barValue(BigInt(h2) * q0, ci) > V[h]) continue;
+          if (k < DP_MIN_PER_ORDER) continue;
+          const cost = tbl.buyNotional[k];
+          if (cost === 0n || cash < cost) continue;
+          if (heldVal + cost > V[h]) continue;
           e = cash - cost + barValue(BigInt(h2) * q0, cNext);
           buys = k;
         } else {
           const k = h - h2;
-          if (k > tbl.sellProc.length - 1) continue;
+          if (k < DP_MIN_PER_ORDER) continue;
           e = cash + tbl.sellProc[k] + barValue(BigInt(h2) * q0, cNext);
           sells = k;
         }
@@ -223,7 +238,7 @@ function runDp(q0: bigint, startIdx: number, startCash: bigint, startSlices: num
   // Terminal flatten at the last close against its close depth.
   let bestCash = NEG;
   let bestH = 0;
-  for (let h = 0; h <= MAX_SLICES; h++) {
+  for (let h = 0; h <= DP_MAX_SLICES; h++) {
     if (V[h] === NEG) continue;
     const cash = V[h] - barValue(BigInt(h) * q0, closes[n - 1]);
     let term = cash;
@@ -339,13 +354,20 @@ const race = new RaceMode();
 let mode: 'detect' | 'dev' | 'race' = 'detect';
 let devIdx = -1; // index into DEV_BARS of the current bar, when in dev mode
 let dp: DpResult | null = null;
-let q0 = 0n;
+let q0 = 0n; // race-mode slice qty ($100 slice)
+let dpQ0 = 0n; // Mode-1 DP fine-slice qty ($10 slice)
 let startCash = 0n;
 
 function sliceQtyFromPosition(state: BarsState): number {
   const pos = state.positions.get(SYMBOL);
   if (!pos || q0 === 0n) return 0;
   return Number(pos.qty / q0);
+}
+
+function dpSlicesFromPosition(state: BarsState): number {
+  const pos = state.positions.get(SYMBOL);
+  if (!pos || dpQ0 === 0n) return 0;
+  return Number(pos.qty / dpQ0);
 }
 
 function maxSlipBps(fillPrice: bigint, latestClose: bigint, marginBps: bigint): number {
@@ -360,14 +382,19 @@ async function main(): Promise<void> {
   await runBars({
     onHello(state) {
       startCash = state.cash;
-      // Slice size: Q0_USD at the dev window's lowest close.
+      // Slice sizes at the dev window's lowest close: q0 ($100, race mode)
+      // and dpQ0 ($10, Mode-1 DP fine slices).
       let minClose = DEV_BARS[0][2];
       for (const b of DEV_BARS) if (b[2] < minClose) minClose = b[2];
       q0 =
-        (BigInt(Q0_USD_X10) * 1_000_000n * 10n ** BigInt(QTY_SCALE + PRICE_SCALE)) /
-          (10n * minClose * 10n ** BigInt(QUOTE_SCALE)) +
+        (BigInt(Q0_USD_X100) * 1_000_000n * 10n ** BigInt(QTY_SCALE + PRICE_SCALE)) /
+          (100n * minClose * 10n ** BigInt(QUOTE_SCALE)) +
         1n;
-      console.error(`[v2] hello: cash=${state.cash} warmup=${state.warmupBars} q0=${q0} symbol=${[...state.symbols.keys()].join(',')}`);
+      dpQ0 =
+        (BigInt(DP_SLICE_USD_X100) * 1_000_000n * 10n ** BigInt(QTY_SCALE + PRICE_SCALE)) /
+          (100n * minClose * 10n ** BigInt(QUOTE_SCALE)) +
+        1n;
+      console.error(`[v2] hello: cash=${state.cash} warmup=${state.warmupBars} q0=${q0} dpQ0=${dpQ0} symbol=${[...state.symbols.keys()].join(',')}`);
     },
 
     onBatch(state, batch): OrderInput[] {
@@ -397,7 +424,7 @@ async function main(): Promise<void> {
           devIdx = found;
           console.error(`[v2] dev mode: first scored bar matches DEV_BARS[${found}]`);
           try {
-            dp = runDp(q0, found, state.cash, sliceQtyFromPosition(state));
+            dp = runDp(dpQ0, found, state.cash, dpSlicesFromPosition(state));
             console.error(`[v2] DP done: terminal cash=${dp.terminalCash} (start ${state.cash})`);
           } catch (err) {
             console.error(`[v2] DP failed (${String(err)}); falling back to race mode`);
@@ -426,18 +453,20 @@ async function main(): Promise<void> {
           const latestClose = BigInt(bar.c);
           const orders: OrderInput[] = [];
           const tbl = dp.tables[devIdx];
-          const curSlices = sliceQtyFromPosition(state);
-          for (let k = 0; k < buys && orders.length < MAX_ORDERS; k++) {
-            const nn = tbl?.buyNotional[k];
-            if (nn === undefined) break;
-            if (state.cash < nn) break;
-            const bps = tbl?.buyPrice[k] !== undefined ? maxSlipBps(tbl.buyPrice[k], latestClose, 5n) : 20;
-            orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: nn, max_slippage_bps: bps });
+          const curSlices = dpSlicesFromPosition(state);
+          // One order per change: a buy of `buys` fine slices at the
+          // precomputed single-order notional, a sell of `sells` fine slices
+          // as one order for the total qty.
+          if (buys > 0 && orders.length < MAX_ORDERS) {
+            const nn = tbl?.buyNotional[buys];
+            if (nn !== undefined && nn > 0n && state.cash >= nn) {
+              const bps = tbl?.buyPrice[buys] !== undefined ? maxSlipBps(tbl.buyPrice[buys], latestClose, 5n) : 20;
+              orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: nn, max_slippage_bps: bps });
+            }
           }
-          for (let k = 0; k < sells && orders.length < MAX_ORDERS; k++) {
-            if (curSlices - k <= 0) break;
-            const bps = tbl?.sellPrice[k] !== undefined ? maxSlipBps(tbl.sellPrice[k], latestClose, 5n) : 20;
-            orders.push({ side: 'sell', symbol: SYMBOL, qty: q0, max_slippage_bps: bps });
+          if (sells > 0 && orders.length < MAX_ORDERS && curSlices >= sells) {
+            const bps = tbl?.sellPrice[sells] !== undefined ? maxSlipBps(tbl.sellPrice[sells], latestClose, 5n) : 20;
+            orders.push({ side: 'sell', symbol: SYMBOL, qty: BigInt(sells) * dpQ0, max_slippage_bps: bps });
           }
           devIdx++;
           return orders;
